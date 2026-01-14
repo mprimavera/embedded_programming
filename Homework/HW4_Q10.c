@@ -1,0 +1,286 @@
+/*-------------------------Directives---------------------------*/
+#include "pico/stdlib.h"
+#include "hardware/timer.h"
+#include "hardware/gpio.h"
+#include "hardware/adc.h"
+#include "hardware/pwm.h"
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*--------------------Timer Data Structures---------------------*/
+// creates a repeating timer data structure
+struct repeating_timer my_timer;
+// creates a repeating time for ADC reads
+struct repeating_timer adc_reading;
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*------------------------Pin Mapping---------------------------*/
+// maps pins to LED segment names for enhanced readability of code
+const int A = 19;
+const int B = 18;
+const int C = 17;
+const int D = 16;
+const int E = 15;
+const int F = 14;
+const int G = 13;
+const int DP = 20;
+#define ADC_GPIO 26
+// the Pico 2 W internal clock speed
+const int internal_clock_frequency = 150000000;
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*------------------------Global Arrays-------------------------*/
+// LED display pins array
+int gpio_pins[8] = {A, B, C, D, E, F, G, DP};
+// LED anodes array
+int anodes[4] = {9, 10, 11, 12};
+// array for cycling through digits to display on each LED segment
+int digits_to_display[4] = {0, 0, 0, 0};
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*----------------LED Segment to Digit Mapping------------------*/
+// binary sequence for the LEDs to form the numbers 1 through 10
+// column values:      A  B  C  D  E  F  G
+int numbers[10][7] = {{0, 0, 0, 0, 0, 0, 1}, // 0
+                      {1, 0, 0, 1, 1, 1, 1}, // 1
+                      {0, 0, 1, 0, 0, 1, 0}, // 2
+                      {0, 0, 0, 0, 1, 1, 0}, // 3
+                      {1, 0, 0, 1, 1, 0, 0}, // 4
+                      {0, 1, 0, 0, 1, 0, 0}, // 5
+                      {0, 1, 0, 0, 0, 0, 0}, // 6
+                      {0, 0, 0, 1, 1, 1, 1}, // 7
+                      {0, 0, 0, 0, 0, 0, 0}, // 8
+                      {0, 0, 0, 1, 1, 0, 0}};// 9
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*------------------------Global Numbers-----------------------*/
+// counter for cycling through DIG 1 - 4
+unsigned int counter = 0;
+// value of 2^15 - 1, which is the max of the range the ADC can output
+float adc_scaler = 4095.0;
+// variables for ADC to voltage conversion
+float adc_value, ratio;
+// anode pin variable for calling the display_digit() function
+int anode_dig_pin, pwm_high_cycles, display_percent, slice_number, pwm_rollover_count;
+// set the desired PWM frequency
+int pwm_frequency = 10000;
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+
+/*------------------Function to Initialize All Pins-------------*/
+int init_pins()
+{
+  // sets all LED pins to low
+  for(int i = 0; i < 8; i++)
+  {
+    // initialize each display pin as a GPIO
+    gpio_init(gpio_pins[i]);
+    // set each display pin as an output
+    gpio_set_dir(gpio_pins[i], GPIO_OUT);
+    // sets all the display pins to low to turn off all LEDs
+    gpio_put(gpio_pins[i], 0);
+  }
+
+  // sets all anode pins to low (after LEDs so current doesn't flow backwards through LED)
+  for(int i = 0; i < 4; i++)
+  {
+    // initialize each anode pin as a GPIO
+    gpio_init(anodes[i]);
+    // set each anode pin as an output
+    gpio_set_dir(anodes[i], GPIO_OUT);
+    // powers off all anodes
+    gpio_put(anodes[i], 0);
+  }
+
+  return 0;
+}
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*--------------------Function to Clear All Pins---------------*/
+int clear_pins()
+{
+
+  // sets all LED pins to low
+  for(int i = 0; i < 8; i++)
+  {
+    gpio_put(gpio_pins[i], 0); // sets all the display pins to low to turn off all LEDs
+  }
+
+  // sets all anode pins to low (after LEDs so current doesn't flow backwards through LED)
+  for(int i = 0; i < 4; i++)
+  {
+    // powers off all anodes
+    gpio_put(anodes[i], 0);
+  }
+
+  return 0;
+}
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*----------Function to Display Digits on LED Display----------*/
+int display_digit(int anode, int digit)
+{
+  // sets all pins to 0 to clear out the screen
+  clear_pins();
+  // powers the proper anode
+  gpio_put(anodes[anode], 1);
+
+  // sets the proper pin value on each iteration
+  for(int i = 0; i < 7; i++)
+  {
+    gpio_put(gpio_pins[i], numbers[digit][i]);
+
+    // turns on decimal point on first display digit
+    if(anode == 2)
+    {
+      gpio_put(DP, 0);
+    }
+
+    // turns off decimal point on second, third and fourth display digit
+    if(anode != 2)
+    {
+      gpio_put(DP, 1);
+    }
+
+  }
+
+  return 0;
+}
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*----------------ADC Reading on Timer Interrupt---------------*/
+bool adc_timer(struct repeating_timer *t)
+{
+
+  // reads the ADC value
+  adc_value = adc_read();
+  // gets the ratio of the ADC reading to the max reading
+  ratio = (adc_value / adc_scaler);
+  // calculates the number of cycles to set high to have a duty cycle at the % of the ADC reading
+  pwm_high_cycles = ratio * pwm_rollover_count;
+  // creates an int from the ratio to display as percent, with 3 significant figures
+  display_percent = ratio * 1000;
+
+  // sets the duty cycle (number of cycles to keep high out of 12500)
+  pwm_set_chan_level(slice_number, PWM_CHAN_A, pwm_high_cycles); // initialize to 0 to start
+
+  return true;
+
+}
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*----------------Display Digits on LED on Interrupt-----------*/
+bool display_digits(struct repeating_timer *t)
+{
+
+  // sets position 1 of display digit array to the first value of display_percent
+  digits_to_display[0] = (display_percent / 1000) % 10;
+  // sets position 2 of display digit array
+  digits_to_display[1] = (display_percent / 100) % 10;
+  // sets position 3 of display digit array
+  digits_to_display[2] = (display_percent / 10) % 10;
+  // sets position 4   of display digit array
+  digits_to_display[3] = display_percent % 10;
+
+  // cycles through the anodes for displaying the proper decimal place
+  anode_dig_pin = (counter % 4);
+  // increments counter
+  counter++;
+
+  // calls display_digit() with the correct anode and digit values
+  display_digit(anode_dig_pin, digits_to_display[anode_dig_pin]);
+
+  return true;
+}
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
+
+/*-----------------Main Loop for Initializations---------------*/
+int main()
+{
+  // initialize ADC
+  adc_init();
+  // disables shared pin as IO
+  adc_gpio_init(ADC_GPIO);
+  // selects GPIO26 as ADC0
+  adc_select_input(0);
+
+  // initialize pins for LED display
+  init_pins();
+
+
+  //------------------- PWM Setup --------------------
+  // sets GPIO 0 to PWM
+  gpio_set_function(0, GPIO_FUNC_PWM);
+
+  // set the variable to the PWM slice on GPIO 0
+  uint slice_num = pwm_gpio_to_slice_num(0);
+  // sets global variable slice_number to slice_num for calls outside of main
+  slice_number = slice_num;
+  // sets rollover count for the desired clock frequency
+  pwm_rollover_count = internal_clock_frequency / pwm_frequency;
+  // subtract 1 because 0 is included
+  pwm_rollover_count -= 1;
+  pwm_set_wrap(slice_num, pwm_rollover_count);
+
+  // creates the set point
+  // i.e. duty cycle (number of cycles to keep high out of 15000)
+  pwm_set_chan_level(slice_num, PWM_CHAN_A, 0); // initialize to 0 to start
+
+  // turns on the PWM signal
+  pwm_set_enabled(slice_num, true);
+
+
+
+
+
+  //-------------------Timer Setup------------------------
+  // creates timer interrupt to take an ADC reading in 500 ms second intervals
+  add_repeating_timer_ms(500, adc_timer, NULL, &adc_reading);
+  // creates timer interrupt to display an ADC reading in 5 ms second intervals
+  add_repeating_timer_ms(5, display_digits, NULL, &my_timer);
+
+
+  // this while loop will run repeatedly after compiled and put onto the RP2350
+  while(true) // creates an infinite loop
+  {
+
+  } // end of while
+
+    return 0;
+} // end of main
+/* --------------------------------------------------------------
+---------------------------------------------------------------*/
+
+
